@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         慕课互评批量助手
 // @namespace    https://dsh.local/muhu
-// @version      2.0.0
+// @version      3.1.0
 // @description  中国大学MOOC(icourse163) 作业互评批量批阅：自动满分 + 评语 + 提交 + 自动切下一份（按真实页面结构重写）
-// @author       jiyeguang25
+// @author       you
 // @match        https://www.icourse163.org/*
 // @grant        unsafeWindow
 // @license      MIT
@@ -260,19 +260,22 @@
     }
 
     // ============ 提交 ============
-    function clickSubmit() {
-        const btn =
-            document.querySelector("a.j-submitbtn") ||
+    // 注意：返回 true 只代表"找到了提交按钮并点了它"，不代表服务端已接受。
+    // 真正的成功要靠 submitReviewOne() 里的"提交后页面是否真实推进"来判定。
+    function findSubmitBtn() {
+        return document.querySelector("a.j-submitbtn") ||
             document.querySelector(".j-submitbtn") ||
             Array.from(document.querySelectorAll("a,button")).find((el) => {
                 if (isPanelEl(el)) return false;
                 const t = (el.textContent || "").trim();
-                return /提交批阅|提交评分|提交|批阅/.test(t);
-            });
-        if (btn) {
-            try { btn.click(); return true; } catch (e) { return false; }
-        }
-        return false;
+                // 只认明确的"提交"类文案，去掉过宽的"批阅"，避免误点其它按钮
+                return /^提交批阅$|^提交评分$|^提交$|^确认提交$|^提交作业$/.test(t);
+            }) || null;
+    }
+    function clickSubmit() {
+        const btn = findSubmitBtn();
+        if (!btn) return false;
+        try { btn.click(); return true; } catch (e) { return false; }
     }
 
     // ============ 下一份 ============
@@ -285,6 +288,20 @@
         }) || null;
     }
 
+    // 生成当前待批作业的"指纹"，用于判断提交后内容是否真的换了一份。
+    // 取评语输入框当前值 + 提交按钮是否还存在 + 各评分项选中值，拼成一串。
+    function snapshotFingerprint() {
+        const parts = [];
+        document.querySelectorAll("textarea.j-textarea.inputtxt, textarea.inputtxt, textarea, [contenteditable='true']")
+            .forEach((el) => { if (!isPanelEl(el)) parts.push(el.value != null ? el.value : el.textContent || ""); });
+        const checked = [];
+        document.querySelectorAll("div.detail div.s input[type='radio']:checked").forEach((r) => checked.push(r.value));
+        parts.push("scores=" + checked.join(","));
+        const sub = findSubmitBtn();
+        parts.push("submit=" + (sub ? "1" : "0"));
+        return parts.join("|");
+    }
+
     // ============ 主流程 ============
     async function reviewOne(fillOnly) {
         const scored = selectMaxScore();
@@ -295,6 +312,11 @@
             return true;
         }
 
+        // 提交前先拍"指纹"，并记录"下一份"按钮提交前是否已存在。
+        // 若提交前就已有"下一份"，它的存在不能作为提交成功的证据。
+        const before = snapshotFingerprint();
+        const nextExistedBefore = !!findNextControl();
+
         // 有的题目提交前要先点一次"确认"，这里兼容一层
         let ok = clickSubmit();
         if (!ok) {
@@ -302,20 +324,35 @@
             await sleep(2000);
             ok = clickSubmit();
         }
-        if (!ok) return false;
-
-        // 提交后等"下一份"出现，只有确认页面真正推进了才算成功
-        const next = await waitFor(findNextControl, CONFIG.submitWait);
-        if (next) {
-            next.click();
-            return true;
+        if (!ok) {
+            log("未找到可点击的提交按钮，本份不计入成功。");
+            return false;
         }
 
-        // 没有"下一份"：可能批阅已全部完成，也可能是本次提交实际失败
-        if (isReviewFinished()) {
-            return true; // 确实全部完成了，计为成功
+        // 关键：等页面出现"提交后"的明确信号才算成功。
+        // 判定优先级：
+        //   1) 指纹变化（新一份作业的内容/评分/提交按钮状态变了）——最可靠
+        //   2) 出现提交前不存在的"下一份"按钮——说明刚交完这份
+        //   3) 出现明确的"全部完成"提示
+        // 注意：提交前就已存在的"下一份"按钮不算证据（避免误判）。
+        const advanced = await waitFor(() => {
+            const after = snapshotFingerprint();
+            if (after !== before) return "changed";
+            const nextNow = findNextControl();
+            if (nextNow && !nextExistedBefore) return "next";
+            if (isReviewFinished()) return "finished";
+            return null;
+        }, CONFIG.submitWait);
+
+        if (!advanced) {
+            log("提交后未见页面推进（提交可能失败），本份不计入成功。");
+            return false;
         }
-        return false; // 未确认推进 → 不计数，重试
+
+        // 推进确认后，点"下一份"（若存在）继续
+        const next = findNextControl();
+        if (next) next.click();
+        return true;
     }
 
     // 判断是否"已经批完了/没有待批作业"（避免把失败误判成完成）
