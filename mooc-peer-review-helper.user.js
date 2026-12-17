@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         慕课互评批量助手
 // @namespace    https://dsh.local/muhu
-// @version      3.5.1
-// @description  中国大学MOOC(icourse163) 作业互评批量批阅：自动满分 + 评语 + 提交 + 自动切下一份，一键互评+自评、独立"仅自评"，评分项数量全动态自适应，兼容未评第一份的“开始评分”入口，结束后返回互评列表
+// @version      3.5.2
+// @description  中国大学MOOC(icourse163) 作业互评批量批阅：自动满分 + 评语 + 提交 + 自动切下一份，一键互评+自评、独立"仅自评"，评分项全动态自适应，兼容“开始评分”入口，自动处理并发限制弹窗、不再虚报份数
 // @author       you
 // @match        https://www.icourse163.org/*
 // @grant        unsafeWindow
@@ -170,6 +170,28 @@
     }
     function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
+    // 提交过快时 icourse163 会弹 .ux-modal_dialog「提示 / 并发限制，请稍后再试 / 确认」。
+    // 这个弹窗出现 = 本次提交【失败】（服务端拒绝了），但页面同时会显示"已提交评分"提示，
+    // 若不处理就会误判成功 → 虚报份数。返回 {clicked, limited}。
+    function dismissDialogs() {
+        const dialogs = Array.from(document.querySelectorAll(".ux-modal_dialog, [class*=ux-modal_dialog]"))
+            .filter((el) => isVisible(el));
+        let clicked = 0, limited = false;
+        dialogs.forEach((dlg) => {
+            const text = (dlg.textContent || "");
+            if (/并发限制|频繁|稍后再试|操作太快|重试/.test(text)) limited = true;
+            // 优先点 .ux-modal-btn「确认」，其次点 .ux-modal_close
+            const btn = dlg.querySelector(".ux-modal-btn") ||
+                Array.from(dlg.querySelectorAll("a,button,span")).find((el) =>
+                    isVisible(el) && /^确[认定]$|^知道了$|^好的$/.test((el.textContent || "").trim())) ||
+                dlg.querySelector(".ux-modal_close");
+            if (btn) {
+                try { btn.click(); clicked++; } catch (e) { /* ignore */ }
+            }
+        });
+        return { clicked, limited };
+    }
+
     function waitFor(fn, timeout) {
         const t0 = Date.now();
         return new Promise((resolve) => {
@@ -328,18 +350,42 @@
     // 提交成功的"正证据"：
     //   互评 —— "恭喜你，已经提交…评分" / "还剩余X个学员"
     //   自评 —— "恭喜你完成自评"
-    function submittedSuccessfully(mode) {
-        const text = document.body.innerText || "";
-        // 自评页提交后的提示文案在不同作业里不一致：可能是"完成自评"，
-        // 也可能是和互评一样的"恭喜你，已经提交了...评分"。两种都认，避免误判失败。
-        const selfOk = /恭喜你完成自评|完成自评|自评.{0,6}(成功|完成)/.test(text);
-        const peerOk = /恭喜你[^。]{0,20}提交|已经提交了?.{0,6}(评分|作业)|提交成功/.test(text);
-        // 自评提交后页面有多种可能：出现成功提示、表单消失（跳回列表）、或整页刷新。
-        // 只要"提交按钮消失"或"已回到列表页"，也算提交成功。
-        const formGone = !findSubmitBtn() || (document.querySelectorAll(".j-answer").length === 0);
-        const ok = mode === "self" ? (selfOk || peerOk || formGone) : (peerOk || selfOk);
-        const finished = mode === "self" ? (selfOk || formGone) : isReviewFinished();
-        return { ok: ok || finished, next: mode === "peer" && !!findNextControl(), finished };
+    // 当前可见的成功提示文案（取指纹用）。提交后文案会变（如"再来一份"/"还剩余N个学员"），
+    // 用"文案是否与提交前不同"判定本次提交是否真的成功，避免残留提示导致虚报。
+    function successTipText() {
+        const tips = Array.from(document.querySelectorAll(".j-tip"));
+        for (const el of tips) {
+            if (!isVisible(el)) continue;
+            const t = (el.textContent || "").trim();
+            if (/恭喜你[^。]{0,20}(提交|评分)|已经提交了?.{0,6}(评分|作业)|还剩余\d+个学员|再来一?份/.test(t)) {
+                return t;
+            }
+        }
+        return "";
+    }
+    function successTipVisible() { return successTipText().length > 0; }
+
+    function submittedSuccessfully(mode, tipBefore) {
+        if (mode === "self") {
+            // 自评提交后：出现成功提示 / 表单消失 / 回到列表都算成功
+            const text = document.body.innerText || "";
+            const selfOk = /恭喜你完成自评|完成自评|自评.{0,6}(成功|完成)/.test(text);
+            const formGone = !findSubmitBtn() || document.querySelectorAll(".j-answer").length === 0;
+            return { ok: selfOk || formGone, next: false, finished: selfOk || formGone };
+        }
+        // 互评可靠判据：提交后成功提示"新出现"或"文案发生变化"（相对提交前基线）。
+        // 单纯"可见"不够——上一份的提示可能残留可见，导致虚报份数。
+        const tipNow = successTipText();
+        const nextNow = !!findNextControl();
+        const tipChanged = !!tipNow && tipNow !== tipBefore.tipText;
+        const appeared = !!tipNow && !tipBefore.tipVisible;
+        const nextAppeared = nextNow && !tipBefore.next;
+        const finished = isReviewFinished();
+        return {
+            ok: tipChanged || appeared || nextAppeared || finished,
+            next: nextNow,
+            finished,
+        };
     }
 
     function snapshotFingerprint() {
@@ -369,8 +415,15 @@
             return true;
         }
 
-        // 提交前记住当前这份的正文摘要，用来等"下一份"真正加载
+        // 提交前必须等"成功提示"完全隐藏——上一份提交后它会残留可见一小段时间，
+        // 若此时把可见状态记成基线(true)，本份提交后就无法区分新旧，导致虚报。
+        await waitFor(() => successTipVisible() ? null : true, 5000);
         const keyBefore = answerKey();
+        const tipBefore = {
+            tipText: successTipText(),
+            tipVisible: successTipVisible(),
+            next: !!findNextControl(),
+        };
 
         let ok = clickSubmit();
         if (!ok) {
@@ -383,18 +436,48 @@
             return false;
         }
 
-        // 关键修正：icourse163 提交后"继续评估下一份"按钮由隐藏变可见，
-        // 并出现"恭喜你,你已经提交了...评分"提示——这就是提交成功的明确信号。
-        // 旧版靠"指纹变化/新出现的下一份按钮"判定，但该按钮提交前就在 DOM 里，
-        // 指纹也不变，导致每次都误判为失败，于是"一次只能提交一份"。
-        const confirmation = await waitFor(() => {
-            const s = submittedSuccessfully(mode);
-            if (s.ok || s.next) return s;
-            return null;
-        }, CONFIG.submitWait);
+        // 提交后监视并发限制弹窗：一旦出现即【本次提交失败】，点掉确认，并记录标志。
+        // 这是虚报份数的真正根源：服务端拒绝时前端仍显示"已提交评分"提示。
+        let hitLimit = false;
+        const dialogWatch = setInterval(() => {
+            const r = dismissDialogs();
+            if (r.limited) {
+                hitLimit = true;
+                if (r.clicked > 0) log("检测到“并发限制，请稍后再试”，已关闭弹窗；本次提交失败。");
+            }
+        }, 300);
+        setTimeout(() => clearInterval(dialogWatch), CONFIG.submitWait);
 
+        // 判定成功前先给并发弹窗留出出现时间：服务端拒绝时前端同样会显示"已提交评分"，
+        // 若不等弹窗就判成功，就会虚报。这里先主动查一次弹窗，再进入等待。
+        const firstCheck = dismissDialogs();
+        if (firstCheck.limited) hitLimit = true;
+
+        const confirmation = await waitFor(() => {
+            // 每次轮询都先查弹窗，弹窗优先级最高
+            const d = dismissDialogs();
+            if (d.limited) hitLimit = true;
+            if (hitLimit) return { limited: true };
+            // 成功提示要连续稳定若干轮才认（防止弹窗稍后才冒出来）
+            const s = submittedSuccessfully(mode, tipBefore);
+            return s.ok ? s : null;
+        }, CONFIG.submitWait);
+        clearInterval(dialogWatch);
+
+        // 判定成功后保持观察 1.2 秒，若这期间又弹并发框则推翻成功
+        // （并发弹窗可能比成功提示晚出现，必须再确认一次）
+        await sleep(1200);
+        const afterCheck = dismissDialogs();
+        if (afterCheck.limited) hitLimit = true;
+
+        if (hitLimit || !confirmation || confirmation.limited) {
+            log("遇到并发限制，本次提交失败（不计份）；冷却 15 秒后重试。");
+            state.limitedWait = true;
+            await sleep(15000);
+            return false;
+        }
         if (!confirmation) {
-            log("提交后未见成功提示（提交可能失败），本份不计入成功。");
+            log("提交后未见成功信号，本份不计入成功。");
             return false;
         }
         if (confirmation.finished) {
@@ -409,24 +492,24 @@
             return true;
         }
 
-        // 互评：点"继续评估下一份"，然后等新作业正文真正加载出来
+        // 互评：提交已被服务端接受（上面 s.ok 确认），本份计成功。
+        // "下一份"按钮只是导航手段：有就点它切下一份；没有（最后一份/已解锁到列表）就回列表。
+        // 绝不能再拿"下一份按钮是否出现/正文是否变化"当成功判据——那会漏计真实成功的提交。
+        // 等"继续评估下一份"按钮变可见（提交成功后异步出现，最多等 6 秒）
+        await waitFor(() => findNextControl() ? true : null, 6000);
         const next = findNextControl();
         if (next) {
-            try { next.click(); } catch (e) { /* 交给下面的等待逻辑 */ }
-        }
-        const loaded = await waitFor(() => {
-            const k = answerKey();
-            return k && k !== keyBefore ? k : null;
-        }, CONFIG.submitWait);
-        if (loaded) {
-            log("已加载下一份作业，正文摘要已变化。");
-        } else {
-            // 页面可能整段刷新重载，等待正文区域重新出现
-            const reborn = await waitFor(() => {
+            try { next.click(); } catch (e) { log("点下一份异常：" + e.message); }
+            const loaded = await waitFor(() => {
                 const k = answerKey();
-                return k ? k : null;
-            }, 5000);
-            log(reborn ? "页面已重载，继续批阅下一份。" : "警告：未确认下一份已加载，仍继续尝试。");
+                return k && k !== keyBefore ? k : null;
+            }, 6000);
+            log(loaded ? "已加载下一份作业。" : "点了下一份但未确认正文变化，继续尝试。");
+        } else {
+            // 没有下一份入口：提交后可能停在成功提示页，返回列表让下一轮从列表重新进入
+            log("无下一份入口，返回互评列表。");
+            goBackToList();
+            await sleep(1200);
         }
         return true;
     }
@@ -542,10 +625,23 @@
         for (let i = 0; i < count && state.running; i++) {
             if (i >= CONFIG.maxLoop) { log("达到最大循环次数，停止"); break; }
 
+            // 若上一份提交后回到了列表页，本轮先重新进入互评页再打分
+            if (mode === "peer" && document.querySelectorAll(".j-answer").length === 0) {
+                await ensureOnList();
+                const inPeer = await enterPeerEval();
+                if (!inPeer) { log("无法重新进入互评页，停止。"); break; }
+            }
+
             let ok = false;
             try { ok = await reviewOne(fillOnly, mode); } catch (e) { log("执行异常：" + e.message); }
 
             if (!ok) {
+                // 并发限制属于服务端限流，不是"无进展"，不累加计数（脚本内已冷却 15 秒）
+                if (state.limitedWait) {
+                    state.limitedWait = false;
+                    log("本轮因并发限制重试，不计入连续无进展。");
+                    continue;
+                }
                 state.noProgress++;
                 log(`本份未成功，连续无进展 ${state.noProgress} 次`);
                 if (state.noProgress >= 3) { log("连续 3 次无进展，已停止。"); break; }
