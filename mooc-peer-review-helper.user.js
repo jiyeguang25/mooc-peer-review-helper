@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         慕课互评批量助手
 // @namespace    https://dsh.local/muhu
-// @version      3.5.0
-// @description  中国大学MOOC(icourse163) 作业互评批量批阅：自动满分 + 评语 + 提交 + 自动切下一份，一键互评+自评、独立"仅自评"，评分项数量全动态自适应，结束后返回互评列表
+// @version      3.5.1
+// @description  中国大学MOOC(icourse163) 作业互评批量批阅：自动满分 + 评语 + 提交 + 自动切下一份，一键互评+自评、独立"仅自评"，评分项数量全动态自适应，兼容未评第一份的“开始评分”入口，结束后返回互评列表
 // @author       you
 // @match        https://www.icourse163.org/*
 // @grant        unsafeWindow
@@ -516,9 +516,14 @@
         return false;
     }
 
-    // 进入互评：优先点未提交的"继续进行互评"
+    // 进入互评：两种页面结构
+    //   ① 已评过至少一份：a.j-evabtn「继续进行互评」/ 分数
+    //   ② 还没评第一份：a.j-getnextbtn「开始评分」（列表里显示"尚未参与互评"）
+    // 用同一个选择器覆盖两者，文案匹配放宽到"开始评分"，找不到匹配时回退到任一可见按钮。
     function enterPeerEval() {
-        return enterEval("a.j-evabtn, .j-evabtn", /继续进行互评|继续互评|开始互评/, "互评", 3);
+        return enterEval(
+            "a.j-evabtn, .j-evabtn, a.j-getnextbtn, .j-getnextbtn",
+            /继续互评|开始互评|开始评分|评分/, "互评", 3);
     }
 
     // 进入自评：点"点击自评"
